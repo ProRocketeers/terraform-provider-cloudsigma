@@ -100,6 +100,9 @@ func providerConfigure(provider *schema.Provider) schema.ConfigureContextFunc {
 			return nil, diag.FromErr(err)
 		}
 
-		return client, nil
+		return &providerClient{
+			client:  client,
+			rolling: newRollingCoordinator(),
+		}, nil
 	}
 }

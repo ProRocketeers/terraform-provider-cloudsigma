@@ -64,6 +64,15 @@ build:
 	@echo "    running go build for GOOS=$(DEV_GOOS) GOARCH=$(DEV_GOARCH)"
 	@go build -o $(BUILD_DIR)/$(PROJECT_NAME)$(EXE) main.go
 
+## install-local: Install provider binary into Terraform's local plugin directory (~/.terraform.d/plugins).
+LOCAL_VERSION ?= 2.10.0
+LOCAL_PLUGIN_DIR := $(HOME)/.terraform.d/plugins/registry.terraform.io/prorocketeers/cloudsigma/$(LOCAL_VERSION)/$(DEV_GOOS)_$(DEV_GOARCH)
+.PHONY: install-local
+install-local:
+	@echo "==> Installing $(PROJECT_NAME) v$(LOCAL_VERSION) to $(LOCAL_PLUGIN_DIR)..."
+	@mkdir -p $(LOCAL_PLUGIN_DIR)
+	@go build -ldflags="-X main.version=$(LOCAL_VERSION)" -o $(LOCAL_PLUGIN_DIR)/$(PROJECT_NAME)_v$(LOCAL_VERSION)$(EXE) .
+
 ## docs: Generate and validate provider documentation with tfplugindocs.
 .PHONY: docs
 docs:

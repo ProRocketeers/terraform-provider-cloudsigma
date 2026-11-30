@@ -3,15 +3,19 @@ package cloudsigma
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
+	"math/big"
 	"net/http"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/retry"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -185,21 +189,71 @@ The server resource allows you to manage CloudSigma servers.
 				ValidateFunc: validation.NoZeroValues,
 			},
 
+			"ignore_unmanaged_drives": {
+				Description: "Ignore drives attached outside Terraform (for example hot-plugged CSI persistent volumes). " +
+					"When enabled, externally attached drives are omitted from state refresh (preventing drift noise) " +
+					"and preserved when updating managed drives. Changing this attribute never updates or restarts the server.",
+				// No Default: it would show a diff on every server written before this attribute existed.
+				Type:     schema.TypeBool,
+				Optional: true,
+			},
+
+			"rolling_group": {
+				Description: "Serialize restart-requiring updates for all servers sharing this group name so at most " +
+					"one server restarts at a time. If any server in the group fails during its restart or hooks, " +
+					"remaining peers abort immediately (circuit breaker). Time spent waiting for the group's slot counts " +
+					"against `timeouts.update` (30m by default), so set it to cover every earlier member's restart. " +
+					"Changing this attribute never updates or restarts the server.",
+				Type:         schema.TypeString,
+				Optional:     true,
+				ValidateFunc: validation.NoZeroValues,
+			},
+
+			"pre_restart_command": {
+				Description: "Shell command (executed via `sh -c`) run inside the `rolling_group` lock immediately " +
+					"before stopping a running server for an update (for example to cordon and drain a Kubernetes node). " +
+					"Receives `CLOUDSIGMA_SERVER_ID`, `CLOUDSIGMA_SERVER_NAME`, `CLOUDSIGMA_ROLLING_GROUP`, " +
+					"`CLOUDSIGMA_SERVER_PRIVATE_IP`, and `CLOUDSIGMA_RESTART_PHASE=pre_restart`. " +
+					"Changing this attribute never updates or restarts the server.",
+				Type:     schema.TypeString,
+				Optional: true,
+			},
+
+			"post_restart_command": {
+				Description: "Shell command (executed via `sh -c`) run inside the `rolling_group` lock immediately " +
+					"after starting a server during an update (for example to wait for Kubernetes Ready and uncordon). " +
+					"Receives `CLOUDSIGMA_SERVER_ID`, `CLOUDSIGMA_SERVER_NAME`, `CLOUDSIGMA_ROLLING_GROUP`, " +
+					"`CLOUDSIGMA_SERVER_PRIVATE_IP`, and `CLOUDSIGMA_RESTART_PHASE=post_restart`. " +
+					"Changing this attribute never updates or restarts the server.",
+				Type:     schema.TypeString,
+				Optional: true,
+			},
+
 			"vnc_password": {
-				Description: "VNC Password to connect to server.",
+				Description: "VNC Password to connect to server. A random 8-character password is generated when not set.",
 				Type:        schema.TypeString,
-				Required:    true,
+				Optional:    true,
+				Computed:    true,
+				Sensitive:   true,
 			},
 		},
 	}
 }
 
 func resourceCloudSigmaServerCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client := meta.(*cloudsigma.Client)
+	client := meta.(*providerClient).client
 
 	err := validateSMP(d)
 	if err != nil {
 		return diag.FromErr(err)
+	}
+
+	// The API requires a VNC password; Read stores the generated one.
+	vncPassword := d.Get("vnc_password").(string)
+	if vncPassword == "" {
+		if vncPassword, err = randomVNCPassword(); err != nil {
+			return diag.FromErr(err)
+		}
 	}
 
 	// build create configuration
@@ -210,7 +264,7 @@ func resourceCloudSigmaServerCreate(ctx context.Context, d *schema.ResourceData,
 				Memory:      d.Get("memory").(int),
 				Name:        d.Get("name").(string),
 				SMP:         d.Get("smp").(int),
-				VNCPassword: d.Get("vnc_password").(string),
+				VNCPassword: vncPassword,
 			},
 		},
 	}
@@ -334,7 +388,7 @@ func resourceCloudSigmaServerCreate(ctx context.Context, d *schema.ResourceData,
 }
 
 func resourceCloudSigmaServerRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client := meta.(*cloudsigma.Client)
+	client := meta.(*providerClient).client
 
 	server, resp, err := client.Servers.Get(ctx, d.Id())
 	if err != nil {
@@ -358,22 +412,27 @@ func resourceCloudSigmaServerRead(ctx context.Context, d *schema.ResourceData, m
 		_ = d.Set("ssh_keys", extractSSHKeys(server.PublicKeys))
 	}
 
-	if drives, ok := flattenServerDrives(server.Drives); ok {
+	readDrives := server.Drives
+	if d.Get("ignore_unmanaged_drives").(bool) {
+		// No managed drives means none in state, not every live drive.
+		readDrives = filterManagedDrives(server.Drives, configuredManagedDrives(d))
+	}
+	if drives, ok := flattenServerDrives(readDrives); ok {
 		if err := d.Set("drive", drives); err != nil {
 			return diag.Errorf("error setting server drives: %v", err)
 		}
 	}
 
 	if server.Meta != nil {
-		meta := make(map[string]interface{})
+		serverMeta := make(map[string]interface{})
 		for k, val := range server.Meta {
-			// Ignore ssh_public key as it is managed by ssh_keys property
-			if k != "ssh_public_key" {
-				meta[k] = val.(string)
+			// Ignore ssh_public_key as it is managed by ssh_keys property
+			if k != "ssh_public_key" && val != nil {
+				serverMeta[k] = fmt.Sprint(val)
 			}
 		}
-		if len(meta) > 0 {
-			_ = d.Set("meta", meta)
+		if len(serverMeta) > 0 || len(d.Get("meta").(map[string]interface{})) > 0 {
+			_ = d.Set("meta", serverMeta)
 		}
 	}
 
@@ -409,18 +468,51 @@ func resourceCloudSigmaServerRead(ctx context.Context, d *schema.ResourceData, m
 	return nil
 }
 
-func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client := meta.(*cloudsigma.Client)
+// serverLocalOnlyAttrs are provider-side directives that never reach the
+// CloudSigma server definition; changing them alone must never PUT or restart.
+var serverLocalOnlyAttrs = []string{
+	"avoid_name_prefix",
+	"ignore_unmanaged_drives",
+	"rolling_group",
+	"pre_restart_command",
+	"post_restart_command",
+}
 
-	// avoid_name_prefix is a start-time hint only; it never reaches the server
-	// definition, so a change to it alone must not send an update.
-	if !d.HasChangesExcept("avoid_name_prefix") {
+func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) (diags diag.Diagnostics) {
+	pc := meta.(*providerClient)
+	client := pc.client
+
+	ignoreUnmanaged := d.Get("ignore_unmanaged_drives").(bool)
+	unmanagedDrivePrune := false
+	if ignoreUnmanaged && d.HasChange("drive") {
+		oldRaw, newRaw := d.GetChange("drive")
+		oldDrives, _ := oldRaw.([]interface{})
+		newDrives, _ := newRaw.([]interface{})
+		liveServer, _, err := client.Servers.Get(ctx, d.Id())
+		if err != nil {
+			return diag.FromErr(fmt.Errorf("error reading server drives: %w", err))
+		}
+		oldIgnoreRaw, _ := d.GetChange("ignore_unmanaged_drives")
+		oldIgnore, _ := oldIgnoreRaw.(bool)
+		// Only unmanaged drives (e.g. CSI PVs left in state before
+		// ignore_unmanaged_drives was enabled) are leaving state: state-only
+		// cleanup, no PUT and no restart.
+		unmanagedDrivePrune = isUnmanagedDrivePrune(oldDrives, newDrives, liveServer.Drives, oldIgnore)
+	}
+
+	localAttrs := serverLocalOnlyAttrs
+	if unmanagedDrivePrune {
+		localAttrs = append(append([]string(nil), serverLocalOnlyAttrs...), "drive")
+	}
+
+	if !d.HasChangesExcept(localAttrs...) {
 		return resourceCloudSigmaServerRead(ctx, d, meta)
 	}
 
 	// Note that if a server is running, only name, meta, and tags fields can be changed
 	// and all other changes to the definition of a running server will be ignored.
-	needRestart := d.HasChangesExcept("name", "meta", "tags", "avoid_name_prefix")
+	hotUpdatable := append([]string{"name", "meta", "tags"}, localAttrs...)
+	needRestart := d.HasChangesExcept(hotUpdatable...)
 
 	err := validateSMP(d)
 	if err != nil {
@@ -444,22 +536,24 @@ func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData,
 		set["vnc_password"] = v
 	}
 
-	if d.HasChange("drive") {
-		serverDrives := make([]cloudsigma.ServerDrive, 0)
+	var configuredDrives []cloudsigma.ServerDrive
+	driveChanged := d.HasChange("drive") && !unmanagedDrivePrune
+	if driveChanged {
+		configuredDrives = make([]cloudsigma.ServerDrive, 0)
 
 		drives := d.Get("drive").([]interface{})
 		for _, dr := range drives {
 			drive := dr.(map[string]interface{})
 
-			serverDrives = append(serverDrives, cloudsigma.ServerDrive{
-				BootOrder:  len(serverDrives) + 1,
-				DevChannel: fmt.Sprintf("0:%d", len(serverDrives)+1),
+			configuredDrives = append(configuredDrives, cloudsigma.ServerDrive{
+				BootOrder:  len(configuredDrives) + 1,
+				DevChannel: fmt.Sprintf("0:%d", len(configuredDrives)+1),
 				Device:     drive["device"].(string),
 				Drive:      &cloudsigma.Drive{UUID: drive["uuid"].(string)},
 			})
 		}
 
-		set["drives"] = serverDrives
+		set["drives"] = configuredDrives
 	}
 
 	configMeta := d.Get("meta").(map[string]interface{})
@@ -506,10 +600,50 @@ func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData,
 		set["nics"] = serverNICs
 	}
 
+	serverName := d.Get("name").(string)
+	rollingGroup := d.Get("rolling_group").(string)
+	avoidPrefix := d.Get("avoid_name_prefix").(string)
+
+	var opErr error
+	var hookEnv map[string]string
+	stoppedHere := false
 	if needRestart {
-		err = stopServer(ctx, client, d.Id())
-		if err != nil {
-			return diag.FromErr(err)
+		release, acqErr := pc.rolling.Acquire(ctx, rollingGroup)
+		if acqErr != nil {
+			return diag.FromErr(acqErr)
+		}
+		defer func() { release(serverName, opErr) }()
+		// Runs before release: a failure after the stop must not leave the server down.
+		defer func() {
+			if opErr != nil && stoppedHere {
+				diags = append(diags, restartAfterFailure(ctx, client, []string{d.Id()}, avoidPrefix)...)
+			}
+		}()
+
+		current, _, getErr := client.Servers.Get(ctx, d.Id())
+		if getErr != nil {
+			opErr = fmt.Errorf("error checking server status before restart: %w", getErr)
+			return diag.FromErr(opErr)
+		}
+		// Live meta covers a private_ip set outside Terraform; config wins.
+		hookMeta := maps.Clone(current.Meta)
+		if hookMeta == nil {
+			hookMeta = map[string]interface{}{}
+		}
+		maps.Copy(hookMeta, configMeta)
+		hookEnv = serverHookEnv(d.Id(), serverName, rollingGroup, hookMeta)
+
+		if preCmd := d.Get("pre_restart_command").(string); preCmd != "" && current.Status == "running" {
+			if hookErr := runRestartHook(ctx, "pre_restart", preCmd, hookEnv); hookErr != nil {
+				opErr = hookErr
+				return diag.FromErr(opErr)
+			}
+		}
+
+		stoppedHere = current.Status != "stopped"
+		if err = stopServer(ctx, client, d.Id()); err != nil {
+			opErr = err
+			return diag.FromErr(opErr)
 		}
 	}
 
@@ -518,33 +652,279 @@ func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData,
 	path := fmt.Sprintf("servers/%s/", d.Id())
 	req, err := client.NewRequest(http.MethodGet, path, nil)
 	if err != nil {
+		opErr = err
 		return diag.FromErr(err)
 	}
 	var live bytes.Buffer
 	if _, err = client.Do(ctx, req, &live); err != nil {
+		opErr = err
 		return diag.FromErr(err)
+	}
+	if driveChanged && ignoreUnmanaged {
+		oldDrivesRaw, _ := d.GetChange("drive")
+		oldIgnoreRaw, _ := d.GetChange("ignore_unmanaged_drives")
+		oldIgnore, _ := oldIgnoreRaw.(bool)
+		merged, mergeErr := mergeUnmanagedDrives(live.Bytes(), configuredDrives, oldDrivesRaw.([]interface{}), oldIgnore)
+		if mergeErr != nil {
+			opErr = mergeErr
+			return diag.FromErr(mergeErr)
+		}
+		set["drives"] = merged
 	}
 	body, err := serverPutBody(live.Bytes(), set, configMeta)
 	if err != nil {
+		opErr = err
 		return diag.FromErr(err)
 	}
 	log.Printf("[DEBUG] Server update sets: %v", set)
 	req, err = client.NewRequest(http.MethodPut, path, body)
 	if err != nil {
+		opErr = err
 		return diag.FromErr(err)
 	}
 	if _, err = client.Do(ctx, req, nil); err != nil {
+		opErr = err
 		return diag.FromErr(err)
 	}
 
 	if needRestart {
-		err = startServer(ctx, client, d.Id(), d.Get("avoid_name_prefix").(string))
-		if err != nil {
-			return diag.FromErr(err)
+		stoppedHere = false // a failed start is not retried by restartAfterFailure
+		if err = startServer(ctx, client, d.Id(), avoidPrefix); err != nil {
+			opErr = err
+			return diag.FromErr(opErr)
+		}
+		if postCmd := d.Get("post_restart_command").(string); postCmd != "" {
+			if hookErr := runRestartHook(ctx, "post_restart", postCmd, hookEnv); hookErr != nil {
+				opErr = hookErr
+				return diag.FromErr(opErr)
+			}
 		}
 	}
 
 	return resourceCloudSigmaServerRead(ctx, d, meta)
+}
+
+func serverHookEnv(id, name, rollingGroup string, serverMeta map[string]interface{}) map[string]string {
+	env := map[string]string{
+		"CLOUDSIGMA_SERVER_ID":     id,
+		"CLOUDSIGMA_SERVER_NAME":   name,
+		"CLOUDSIGMA_ROLLING_GROUP": rollingGroup,
+	}
+	if ip, ok := serverMeta["private_ip"]; ok && ip != nil {
+		env["CLOUDSIGMA_SERVER_PRIVATE_IP"] = fmt.Sprint(ip)
+	}
+	return env
+}
+
+// configuredManagedDrives returns the drive list from RawConfig when available
+// (e.g. during Create/Update Read-back), falling back to d.Get("drive") (prior
+// state during Refresh). Using RawConfig ensures a migration apply enabling
+// ignore_unmanaged_drives scrubs externally attached drives from state.
+func configuredManagedDrives(d *schema.ResourceData) []interface{} {
+	rawCfg := d.GetRawConfig()
+	if !rawCfg.IsNull() && rawCfg.IsKnown() && rawCfg.Type().IsObjectType() && rawCfg.Type().HasAttribute("drive") {
+		driveAttr := rawCfg.GetAttr("drive")
+		if !driveAttr.IsNull() && driveAttr.IsKnown() && driveAttr.CanIterateElements() {
+			var out []interface{}
+			it := driveAttr.ElementIterator()
+			for it.Next() {
+				_, elem := it.Element()
+				if elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
+					continue
+				}
+				uuidVal := elem.GetAttr("uuid")
+				if uuidVal.IsNull() || !uuidVal.IsKnown() || uuidVal.Type() != cty.String {
+					continue
+				}
+				entry := map[string]interface{}{"uuid": uuidVal.AsString()}
+				if elem.Type().HasAttribute("device") {
+					devVal := elem.GetAttr("device")
+					if !devVal.IsNull() && devVal.IsKnown() && devVal.Type() == cty.String {
+						entry["device"] = devVal.AsString()
+					}
+				}
+				out = append(out, entry)
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	tracked, _ := d.Get("drive").([]interface{})
+	return tracked
+}
+
+// filterManagedDrives returns only the live drives whose UUIDs appear in
+// tracked (from config or prior Terraform state), preserving tracked ordering
+// so externally hot-plugged drives (e.g. CSI volumes) never enter state or
+// cause plan drift.
+func filterManagedDrives(live []cloudsigma.ServerDrive, tracked []interface{}) []cloudsigma.ServerDrive {
+	if live == nil {
+		return nil
+	}
+	byUUID := make(map[string]cloudsigma.ServerDrive, len(live))
+	for _, dr := range live {
+		if dr.Drive != nil && dr.Drive.UUID != "" {
+			byUUID[dr.Drive.UUID] = dr
+		}
+	}
+	filtered := make([]cloudsigma.ServerDrive, 0, len(tracked))
+	seen := make(map[string]struct{}, len(tracked))
+	for _, raw := range tracked {
+		m, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		uuid, _ := m["uuid"].(string)
+		if uuid == "" {
+			continue
+		}
+		if _, dup := seen[uuid]; dup {
+			continue
+		}
+		if dr, exists := byUUID[uuid]; exists {
+			filtered = append(filtered, dr)
+			seen[uuid] = struct{}{}
+		}
+	}
+	return filtered
+}
+
+// isUnmanagedDrivePrune reports whether a drive change only drops drives
+// Terraform never attached: newDrives must be oldDrives with entries removed
+// (same order, UUID and device, so a reorder or device change is a real
+// change), and every removed drive must be detached already or unmanaged.
+//
+// With oldIgnoreUnmanaged, state was already scrubbed by Read, so every
+// attached drive in it is managed. Only on the apply that enables
+// ignore_unmanaged_drives can state still hold CSI volumes; there, as in
+// mergeUnmanagedDrives, a drive without a boot_order counts as unmanaged:
+// Terraform sets boot_order on every drive it attaches, hot-plugged CSI
+// volumes have none.
+func isUnmanagedDrivePrune(oldDrives, newDrives []interface{}, live []cloudsigma.ServerDrive, oldIgnoreUnmanaged bool) bool {
+	key := func(raw interface{}) string {
+		m, _ := raw.(map[string]interface{})
+		uuid, _ := m["uuid"].(string)
+		device, _ := m["device"].(string)
+		return uuid + "\x00" + device
+	}
+	liveBootOrder := make(map[string]int, len(live))
+	for _, dr := range live {
+		if dr.Drive != nil {
+			liveBootOrder[dr.Drive.UUID] = dr.BootOrder
+		}
+	}
+	kept := 0
+	for _, raw := range oldDrives {
+		if kept < len(newDrives) && key(newDrives[kept]) == key(raw) {
+			kept++
+			continue
+		}
+		uuid, _ := raw.(map[string]interface{})["uuid"].(string)
+		bootOrder, attached := liveBootOrder[uuid]
+		if attached && (oldIgnoreUnmanaged || bootOrder > 0) {
+			return false
+		}
+	}
+	return kept == len(newDrives)
+}
+
+// mergeUnmanagedDrives combines Terraform-managed drives with any externally
+// attached drives (such as live CSI volumes) currently present in the live
+// server JSON so updating a managed boot drive does not detach live PVs.
+//
+// When oldIgnoreUnmanaged is true, oldManaged contains only Terraform-managed
+// drives (state was already scrubbed on Read). When oldIgnoreUnmanaged is false
+// (user enabled ignore_unmanaged_drives on the same apply as a real drive
+// change), oldManaged may still include stale CSI UUIDs from prior state; in
+// that transition case, only live drives with a positive boot_order (which
+// Terraform always sets, unlike CSI PVs) are treated as previously managed.
+func mergeUnmanagedDrives(live []byte, managed []cloudsigma.ServerDrive, oldManaged []interface{}, oldIgnoreUnmanaged bool) ([]interface{}, error) {
+	decoder := json.NewDecoder(bytes.NewReader(live))
+	decoder.UseNumber()
+	var obj map[string]interface{}
+	if err := decoder.Decode(&obj); err != nil {
+		return nil, fmt.Errorf("error decoding server drives for merge: %w", err)
+	}
+
+	newManaged := make(map[string]struct{}, len(managed))
+	for _, d := range managed {
+		if d.Drive != nil && d.Drive.UUID != "" {
+			newManaged[d.Drive.UUID] = struct{}{}
+		}
+	}
+	priorManaged := make(map[string]struct{}, len(oldManaged))
+	for _, raw := range oldManaged {
+		if m, ok := raw.(map[string]interface{}); ok {
+			if uuid, _ := m["uuid"].(string); uuid != "" {
+				priorManaged[uuid] = struct{}{}
+			}
+		}
+	}
+
+	var kept []map[string]interface{}
+	liveDrives, _ := obj["drives"].([]interface{})
+	for _, raw := range liveDrives {
+		drMap, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		driveRef, _ := drMap["drive"].(map[string]interface{})
+		uuid, _ := driveRef["uuid"].(string)
+		if uuid == "" {
+			continue
+		}
+		if _, isNew := newManaged[uuid]; isNew {
+			continue
+		}
+		if _, wasOld := priorManaged[uuid]; wasOld {
+			if oldIgnoreUnmanaged || liveDriveHasBootOrder(drMap) {
+				continue
+			}
+		}
+		kept = append(kept, drMap)
+	}
+
+	// Kept drives hold their live dev_channel (a hot-plugged CSI volume
+	// usually takes the next free slot), so managed drives skip those slots.
+	used := make(map[string]bool, len(kept))
+	for _, drMap := range kept {
+		if ch, _ := drMap["dev_channel"].(string); ch != "" {
+			used[ch] = true
+		}
+	}
+	result := make([]interface{}, 0, len(managed)+len(kept))
+	slot := 1
+	for _, d := range managed {
+		for used[fmt.Sprintf("0:%d", slot)] {
+			slot++
+		}
+		d.DevChannel = fmt.Sprintf("0:%d", slot)
+		slot++
+		result = append(result, d)
+	}
+	for _, drMap := range kept {
+		result = append(result, drMap)
+	}
+	return result, nil
+}
+
+func liveDriveHasBootOrder(drMap map[string]interface{}) bool {
+	bo, ok := drMap["boot_order"]
+	if !ok || bo == nil {
+		return false
+	}
+	switch v := bo.(type) {
+	case json.Number:
+		n, err := v.Int64()
+		return err == nil && n > 0
+	case float64:
+		return v > 0
+	case int:
+		return v > 0
+	default:
+		return false
+	}
 }
 
 // serverPutBody builds the body of a server PUT: the server exactly as the API
@@ -585,7 +965,7 @@ func serverPutBody(live []byte, set, configMeta map[string]interface{}) (map[str
 }
 
 func resourceCloudSigmaServerDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client := meta.(*cloudsigma.Client)
+	client := meta.(*providerClient).client
 
 	server, resp, err := client.Servers.Get(ctx, d.Id())
 	if err != nil {
@@ -669,6 +1049,21 @@ func findIPv4Address(server *cloudsigma.Server, addrType string) string {
 	return ""
 }
 
+// randomVNCPassword returns 8 random alphanumerics: classic VNC authentication
+// ignores anything past the 8th character.
+func randomVNCPassword() (string, error) {
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	b := make([]byte, 8)
+	for i := range b {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+		if err != nil {
+			return "", fmt.Errorf("error generating vnc_password: %w", err)
+		}
+		b[i] = alphabet[n.Int64()]
+	}
+	return string(b), nil
+}
+
 func validateSMP(d *schema.ResourceData) error {
 	if v, ok := d.GetOk("smp"); ok {
 		smp := v.(int)
@@ -747,7 +1142,7 @@ func stopServer(ctx context.Context, client *cloudsigma.Client, serverUUID strin
 		return nil
 	}
 
-	_, _, err = client.Servers.Stop(context.Background(), server.UUID)
+	_, _, err = client.Servers.Stop(ctx, server.UUID)
 	if err != nil {
 		return fmt.Errorf("error stopping server: %s", err)
 	}
@@ -759,7 +1154,7 @@ func stopServer(ctx context.Context, client *cloudsigma.Client, serverUUID strin
 		Delay:      5 * time.Second,
 		MinTimeout: 3 * time.Second,
 	}
-	if _, err := stateConf.WaitForStateContext(context.Background()); err != nil {
+	if _, err := stateConf.WaitForStateContext(ctx); err != nil {
 		return fmt.Errorf("error waiting for server (%s) to become stopped: %s", server.UUID, err)
 	}
 
