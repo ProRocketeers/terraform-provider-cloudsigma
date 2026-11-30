@@ -98,19 +98,23 @@ resource "cloudsigma_server" "web" {
 - `cpu` (Number) Server's CPU Clock speed measured in MHz.
 - `memory` (Number) Server's RAM measured in bytes.
 - `name` (String) Human readable name of server.
-- `vnc_password` (String) VNC Password to connect to server.
 
 ### Optional
 
 - `avoid_name_prefix` (String) Ask CloudSigma to start this server on a different physical host than every other server whose name starts with this prefix (the `avoid` start hint). Best effort: the start succeeds even when the hint cannot be satisfied. Only applied when the provider starts the server, so changing it never restarts a running server.
 - `drive` (Block List) Drive attached to the server on creation.The server will boot from the first defined drive in this resource, which get `boot_order = 1`. (see [below for nested schema](#nestedblock--drive))
 - `enclave_page_caches` (List of Number) SGX enclaves defined with its size in bytes.
+- `ignore_unmanaged_drives` (Boolean) Ignore drives attached outside Terraform (for example hot-plugged CSI persistent volumes). When enabled, externally attached drives are omitted from state refresh (preventing drift noise) and preserved when updating managed drives. Changing this attribute never updates or restarts the server.
 - `meta` (Map of String) The field can be used to store arbitrary information in key-value form.
 - `network` (Block List) Network interface card attached to the server. (see [below for nested schema](#nestedblock--network))
+- `post_restart_command` (String) Shell command (executed via `sh -c`) run inside the `rolling_group` lock immediately after starting a server during an update (for example to wait for Kubernetes Ready and uncordon). Receives `CLOUDSIGMA_SERVER_ID`, `CLOUDSIGMA_SERVER_NAME`, `CLOUDSIGMA_ROLLING_GROUP`, `CLOUDSIGMA_SERVER_PRIVATE_IP`, and `CLOUDSIGMA_RESTART_PHASE=post_restart`. Changing this attribute never updates or restarts the server.
+- `pre_restart_command` (String) Shell command (executed via `sh -c`) run inside the `rolling_group` lock immediately before stopping a running server for an update (for example to cordon and drain a Kubernetes node). Receives `CLOUDSIGMA_SERVER_ID`, `CLOUDSIGMA_SERVER_NAME`, `CLOUDSIGMA_ROLLING_GROUP`, `CLOUDSIGMA_SERVER_PRIVATE_IP`, and `CLOUDSIGMA_RESTART_PHASE=pre_restart`. Changing this attribute never updates or restarts the server.
+- `rolling_group` (String) Serialize restart-requiring updates for all servers sharing this group name so at most one server restarts at a time. If any server in the group fails during its restart or hooks, remaining peers abort immediately (circuit breaker). Time spent waiting for the group's slot counts against `timeouts.update` (30m by default), so set it to cover every earlier member's restart. Changing this attribute never updates or restarts the server.
 - `smp` (Number) Symmetric Multiprocessing (SMP) i.e. number of CPU cores.
 - `ssh_keys` (Set of String) A list of the SSH key UUIDs to be applied to the server.
 - `tags` (Set of String) A list of the tags UUIDs to be applied to the server.
 - `timeouts` (Block, Optional) (see [below for nested schema](#nestedblock--timeouts))
+- `vnc_password` (String, Sensitive) VNC Password to connect to server. A random 8-character password is generated when not set.
 
 ### Read-Only
 
@@ -138,6 +142,10 @@ Optional:
 - `ipv4_address` (String) The IP address reference. Only used with `static` type.
 - `type` (String) Configuration type. Valid values: `dhcp`, `static`, `manual`.
 - `vlan_uuid` (String) The UUID of the VLAN reference.
+
+Read-Only:
+
+- `mac` (String) The MAC address of the NIC, assigned by CloudSigma. Useful for DHCP reservations.
 
 
 <a id="nestedblock--timeouts"></a>

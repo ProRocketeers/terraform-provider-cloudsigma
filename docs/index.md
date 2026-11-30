@@ -87,8 +87,11 @@ $ terraform plan
 
 ### Optional
 
-- `base_url` (String, Deprecated) The base URL endpoint for CloudSigma. Default is 'cloudsigma.com/api/2.0/'.
+- `base_url` (String) The API host and path, without a scheme. Overrides 'location'. Example: 'prg1.t-cloud.eu/api/2.0/'.
+- `impersonate` (String) UUID of a user to impersonate after login. All operations then act as that user.
 - `location` (String) The location endpoint for CloudSigma. Default is 'zrh'.
+- `otp_secret` (String, Sensitive) The base32 TOTP secret for accounts with enforced 2FA.
 - `password` (String, Sensitive) The CloudSigma password.
+- `session_cache_dir` (String) Absolute path to a private (0700) directory for reusing the 2FA login session across Terraform runs, so plan and apply do not burn a fresh TOTP each. Disabled when unset.
 - `token` (String, Sensitive) The CloudSigma access token.
 - `username` (String) The CloudSigma user email.
