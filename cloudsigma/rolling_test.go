@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -294,6 +297,40 @@ func TestMergeUnmanagedDrives_SkipsUnmanagedDevChannels(t *testing.T) {
 	}
 	if channels["0:1"] != "boot" || channels["0:2"] != "csi" || channels["0:3"] != "data" {
 		t.Fatalf("unexpected channels %v", channels)
+	}
+}
+
+func TestMergeUnmanagedDrives_RenumbersKeptBootOrder(t *testing.T) {
+	live := []byte(`{
+		"uuid": "srv-1",
+		"drives": [
+			{"boot_order": 1, "dev_channel": "0:1", "device": "scsi", "drive": {"uuid": "old-boot"}},
+			{"boot_order": 5, "dev_channel": "0:2", "device": "scsi", "drive": {"uuid": "ui-b"}},
+			{"boot_order": 1, "dev_channel": "0:3", "device": "scsi", "drive": {"uuid": "ui-a"}},
+			{"dev_channel": "0:4", "device": "scsi", "drive": {"uuid": "csi"}}
+		]
+	}`)
+	managed := []cloudsigma.ServerDrive{
+		{BootOrder: 1, DevChannel: "0:1", Device: "scsi", Drive: &cloudsigma.Drive{UUID: "new-boot"}},
+	}
+	oldManaged := []interface{}{map[string]interface{}{"uuid": "old-boot", "device": "scsi"}}
+	merged, err := mergeUnmanagedDrives(live, managed, oldManaged, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(merged)
+	var got []struct {
+		BootOrder int                   `json:"boot_order"`
+		Drive     struct{ UUID string } `json:"drive"`
+	}
+	_ = json.Unmarshal(raw, &got)
+	order := map[string]int{}
+	for _, g := range got {
+		order[g.Drive.UUID] = g.BootOrder
+	}
+	want := map[string]int{"new-boot": 1, "ui-a": 2, "ui-b": 3, "csi": 0}
+	if !maps.Equal(order, want) {
+		t.Fatalf("boot orders = %v, want %v (%s)", order, want, raw)
 	}
 }
 
@@ -595,6 +632,66 @@ func TestDriveResize_FailedWaitRestartsServers(t *testing.T) {
 	}
 	if got := status.Load().(string); got != "running" {
 		t.Fatalf("server status after failed resize = %q, want running", got)
+	}
+}
+
+func TestDriveResize_LeavesStoppedServerStopped(t *testing.T) {
+	var started atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/servers/srv-1/":
+			_, _ = w.Write([]byte(`{"uuid": "srv-1", "name": "w1", "status": "stopped", "meta": {}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/servers/srv-1/action/":
+			if r.URL.Query().Get("do") == "start" {
+				started.Store(true)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"result": "success", "uuid": "srv-1"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/drives/drv-1/":
+			_, _ = w.Write([]byte(`{"uuid": "drv-1", "status": "resizing"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/drives/drv-1/":
+			_, _ = w.Write([]byte(`{"uuid": "drv-1", "name": "data", "media": "disk", "size": 21474836480, "status": "mounted"}`))
+		default:
+			t.Errorf("unexpected HTTP request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+	baseURL, _ := url.Parse(ts.URL)
+	client := cloudsigma.NewClient(
+		cloudsigma.NewTokenCredentialsProvider("test-token"),
+		cloudsigma.WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			cloned := req.Clone(req.Context())
+			cloned.URL.Scheme, cloned.URL.Host = baseURL.Scheme, baseURL.Host
+			cloned.URL.Path = strings.TrimPrefix(cloned.URL.Path, "/api/2.0")
+			return ts.Client().Transport.RoundTrip(cloned)
+		})}),
+	)
+	pc := &providerClient{client: client, rolling: newRollingCoordinator()}
+	res := resourceCloudSigmaDrive()
+
+	marker := filepath.Join(t.TempDir(), "post-ran")
+	prior := &terraform.InstanceState{ID: "drv-1", Attributes: map[string]string{
+		"id": "drv-1", "name": "data", "media": "disk", "size": "10737418240", "storage_type": "dssd",
+		"mounted_on.#": "1", "mounted_on.0.uuid": "srv-1", "mounted_on.0.resource_uri": "/api/2.0/servers/srv-1/",
+	}}
+	cfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"name": "data", "media": "disk", "size": 21474836480,
+		"post_restart_command": "touch " + marker,
+	})
+	diff, err := res.Diff(context.Background(), prior, cfg, pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, diags := res.Apply(context.Background(), prior, diff, pc); diags.HasError() {
+		t.Fatalf("apply: %v", diags)
+	}
+	if started.Load() {
+		t.Fatal("resize started a server that was stopped before the update")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("post_restart_command ran for a server that was never stopped by the update")
 	}
 }
 

@@ -383,6 +383,10 @@ func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, 
 	// Restart servers that were stopped for size expansion.
 	if sizeChanged && len(mountedOns) > 0 {
 		for i, mountedOn := range mountedOns {
+			// A server that was already stopped stays stopped and gets no post hook.
+			if !slices.Contains(stopped, mountedOn.UUID) {
+				continue
+			}
 			// Dropped before the attempt: a failed start is not retried, but later servers still are.
 			stopped = slices.DeleteFunc(stopped, func(id string) bool { return id == mountedOn.UUID })
 			if startErr := startServer(ctx, client, mountedOn.UUID, avoidPrefix); startErr != nil {

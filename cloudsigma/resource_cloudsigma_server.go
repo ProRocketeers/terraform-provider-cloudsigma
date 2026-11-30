@@ -687,7 +687,8 @@ func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData,
 		return diag.FromErr(err)
 	}
 
-	if needRestart {
+	// A server that was already stopped stays stopped and gets no post hook.
+	if stoppedHere {
 		stoppedHere = false // a failed start is not retried by restartAfterFailure
 		if err = startServer(ctx, client, d.Id(), avoidPrefix); err != nil {
 			opErr = err
@@ -878,11 +879,26 @@ func mergeUnmanagedDrives(live []byte, managed []cloudsigma.ServerDrive, oldMana
 			continue
 		}
 		if _, wasOld := priorManaged[uuid]; wasOld {
-			if oldIgnoreUnmanaged || liveDriveHasBootOrder(drMap) {
+			if oldIgnoreUnmanaged || liveDriveBootOrder(drMap) > 0 {
 				continue
 			}
 		}
 		kept = append(kept, drMap)
+	}
+
+	// Managed drives take boot_order 1..n, so kept drives that have one go
+	// after them, keeping their relative order, and none share a boot_order.
+	var bootable []map[string]interface{}
+	for _, drMap := range kept {
+		if liveDriveBootOrder(drMap) > 0 {
+			bootable = append(bootable, drMap)
+		}
+	}
+	sort.SliceStable(bootable, func(i, j int) bool {
+		return liveDriveBootOrder(bootable[i]) < liveDriveBootOrder(bootable[j])
+	})
+	for i, drMap := range bootable {
+		drMap["boot_order"] = len(managed) + 1 + i
 	}
 
 	// Kept drives hold their live dev_channel (a hot-plugged CSI volume
@@ -909,21 +925,18 @@ func mergeUnmanagedDrives(live []byte, managed []cloudsigma.ServerDrive, oldMana
 	return result, nil
 }
 
-func liveDriveHasBootOrder(drMap map[string]interface{}) bool {
-	bo, ok := drMap["boot_order"]
-	if !ok || bo == nil {
-		return false
-	}
-	switch v := bo.(type) {
+// liveDriveBootOrder returns the drive's boot_order, or 0 when it has none.
+func liveDriveBootOrder(drMap map[string]interface{}) int64 {
+	switch v := drMap["boot_order"].(type) {
 	case json.Number:
-		n, err := v.Int64()
-		return err == nil && n > 0
+		n, _ := v.Int64()
+		return n
 	case float64:
-		return v > 0
+		return int64(v)
 	case int:
-		return v > 0
+		return int64(v)
 	default:
-		return false
+		return 0
 	}
 }
 
