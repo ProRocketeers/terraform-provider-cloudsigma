@@ -325,6 +325,18 @@ func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, 
 	var hookEnvs []map[string]string
 	var stopped []string // servers this update stopped and has not started yet
 	if sizeChanged && len(mountedOns) > 0 {
+		// Taken before the rolling slot (always in that order, so no deadlock) and
+		// released last, after any restartAfterFailure.
+		serverIDs := make([]string, len(mountedOns))
+		for i, m := range mountedOns {
+			serverIDs[i] = m.UUID
+		}
+		unlock, lockErr := pc.servers.lockAll(ctx, serverIDs)
+		if lockErr != nil {
+			return diag.FromErr(lockErr)
+		}
+		defer unlock()
+
 		release, acqErr := pc.rolling.Acquire(ctx, rollingGroup)
 		if acqErr != nil {
 			return diag.FromErr(acqErr)

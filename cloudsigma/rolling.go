@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,50 @@ import (
 type providerClient struct {
 	client  *cloudsigma.Client
 	rolling *rollingCoordinator
+	servers serverLocks
+}
+
+// serverLocks serializes drive resizes that stop the same server. Without it,
+// a second resize sees the server the first one stopped, treats it as
+// already stopped, and never restarts it.
+type serverLocks struct {
+	mu    sync.Mutex
+	locks map[string]chan struct{}
+}
+
+// lockAll locks every server in uuids, in sorted order so two callers never
+// deadlock, and returns a function that unlocks them all.
+func (s *serverLocks) lockAll(ctx context.Context, uuids []string) (func(), error) {
+	ids := slices.Clone(uuids)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+
+	var held []chan struct{}
+	unlock := func() {
+		for _, ch := range held {
+			<-ch
+		}
+	}
+	for _, id := range ids {
+		s.mu.Lock()
+		if s.locks == nil {
+			s.locks = make(map[string]chan struct{})
+		}
+		ch, ok := s.locks[id]
+		if !ok {
+			ch = make(chan struct{}, 1)
+			s.locks[id] = ch
+		}
+		s.mu.Unlock()
+		select {
+		case ch <- struct{}{}:
+			held = append(held, ch)
+		case <-ctx.Done():
+			unlock()
+			return nil, fmt.Errorf("cancelled while waiting for another drive resize on server %s: %w", id, ctx.Err())
+		}
+	}
+	return unlock, nil
 }
 
 // rollingCoordinator serializes disruptive operations (such as server

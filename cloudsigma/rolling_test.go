@@ -698,3 +698,32 @@ func TestDriveResize_LeavesStoppedServerStopped(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestServerLocks_SerializesOverlappingServers: a second resize touching a
+// server already locked waits for the first, and gives up when ctx ends.
+func TestServerLocks_SerializesOverlappingServers(t *testing.T) {
+	var locks serverLocks
+	unlock, err := locks.lockAll(context.Background(), []string{"srv-b", "srv-a", "srv-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := locks.lockAll(ctx, []string{"srv-c", "srv-a"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("overlapping lockAll err = %v, want deadline exceeded", err)
+	}
+	// The failed call must not keep srv-c locked.
+	unlockC, err := locks.lockAll(context.Background(), []string{"srv-c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockC()
+
+	unlock()
+	unlockA, err := locks.lockAll(context.Background(), []string{"srv-a"})
+	if err != nil {
+		t.Fatalf("lockAll after unlock: %v", err)
+	}
+	unlockA()
+}
