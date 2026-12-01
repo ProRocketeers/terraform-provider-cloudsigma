@@ -109,10 +109,18 @@ func (c *rollingCoordinator) Acquire(ctx context.Context, group string) (func(me
 
 	g := c.getGroup(group)
 	log.Printf("[INFO] [rolling] Waiting for slot in rolling_group=%q", group)
+	cancelled := func() error {
+		return fmt.Errorf("cancelled while waiting for rolling group %q (the wait counts against timeouts.update; raise it to cover every earlier member's restart): %w", group, ctx.Err())
+	}
 	select {
 	case g.sem <- struct{}{}:
+		// select picks randomly when both are ready, so a free slot can win over an expired ctx.
+		if ctx.Err() != nil {
+			<-g.sem
+			return nil, cancelled()
+		}
 	case <-ctx.Done():
-		return nil, fmt.Errorf("cancelled while waiting for rolling group %q (the wait counts against timeouts.update; raise it to cover every earlier member's restart): %w", group, ctx.Err())
+		return nil, cancelled()
 	}
 
 	c.mu.Lock()

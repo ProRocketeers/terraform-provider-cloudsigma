@@ -727,3 +727,43 @@ func TestServerLocks_SerializesOverlappingServers(t *testing.T) {
 	}
 	unlockA()
 }
+
+// TestFilterManagedDrives_LiveBootOrderWins: a boot order swapped outside
+// Terraform must reach state, so the plan shows it as drift.
+func TestFilterManagedDrives_LiveBootOrderWins(t *testing.T) {
+	live := []cloudsigma.ServerDrive{
+		{BootOrder: 2, Drive: &cloudsigma.Drive{UUID: "boot"}},
+		{BootOrder: 1, Drive: &cloudsigma.Drive{UUID: "data"}},
+		{Drive: &cloudsigma.Drive{UUID: "no-order"}},
+	}
+	tracked := []interface{}{
+		map[string]interface{}{"uuid": "no-order"},
+		map[string]interface{}{"uuid": "boot"},
+		map[string]interface{}{"uuid": "data"},
+	}
+	var got []string
+	for _, dr := range filterManagedDrives(live, tracked) {
+		got = append(got, dr.Drive.UUID)
+	}
+	if want := []string{"data", "boot", "no-order"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+}
+
+// TestRollingCoordinator_CancelledCtxNeverTakesSlot: a free slot must not win
+// over an expired ctx, and the refusal must leave the slot free.
+func TestRollingCoordinator_CancelledCtxNeverTakesSlot(t *testing.T) {
+	coord := newRollingCoordinator()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 200; i++ { // select picks randomly; repeat to hit both cases
+		if _, err := coord.Acquire(ctx, "g"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Acquire with cancelled ctx: err = %v", err)
+		}
+	}
+	release, err := coord.Acquire(context.Background(), "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release("m", nil)
+}

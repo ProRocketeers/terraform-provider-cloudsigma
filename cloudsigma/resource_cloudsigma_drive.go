@@ -134,6 +134,9 @@ Use "cloudsigma_library_drive" data source to find UUID of the library drive.
 					"one mounted server restarts at a time, with a circuit breaker on failure. " +
 					"Time spent waiting for the group's slot counts against `timeouts.update`, so set it to cover " +
 					"every earlier member's restart. " +
+					"Restarts use this drive's `rolling_group`, hooks and `avoid_name_prefix`, never the mounted " +
+					"server's: set the same values here as on the servers to share their group. A drive mounted on " +
+					"several servers stops all of them together, in one slot. " +
 					"Changing this attribute never updates the drive or restarts any server.",
 				Type:         schema.TypeString,
 				Optional:     true,
@@ -142,6 +145,7 @@ Use "cloudsigma_library_drive" data source to find UUID of the library drive.
 
 			"pre_restart_command": {
 				Description: "Shell command run inside the `rolling_group` lock before stopping a mounted server for drive expansion. " +
+					"Runs via `sh -c` with the same environment variables as the server's `pre_restart_command`. " +
 					"Changing this attribute never updates the drive or restarts any server.",
 				Type:     schema.TypeString,
 				Optional: true,
@@ -149,6 +153,7 @@ Use "cloudsigma_library_drive" data source to find UUID of the library drive.
 
 			"post_restart_command": {
 				Description: "Shell command run inside the `rolling_group` lock after restarting a mounted server following drive expansion. " +
+					"Runs via `sh -c` with the same environment variables as the server's `post_restart_command`. " +
 					"Changing this attribute never updates the drive or restarts any server.",
 				Type:     schema.TypeString,
 				Optional: true,
@@ -357,7 +362,8 @@ func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, 
 			}
 			env := serverHookEnv(srv.UUID, srv.Name, rollingGroup, srv.Meta)
 			hookEnvs = append(hookEnvs, env)
-			if preCmd != "" && srv.Status == "running" {
+			// Same test as the restart below, so the post hook never runs without the pre hook.
+			if preCmd != "" && srv.Status != "stopped" {
 				if hookErr := runRestartHook(ctx, "pre_restart", preCmd, env); hookErr != nil {
 					opErr = hookErr
 					return diag.FromErr(opErr)
