@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/cloudsigma/cloudsigma-sdk-go/cloudsigma"
@@ -119,6 +120,39 @@ Use "cloudsigma_library_drive" data source to find UUID of the library drive.
 				Type:        schema.TypeString,
 				Computed:    true,
 			},
+
+			"avoid_name_prefix": {
+				Description: "Start-time host anti-affinity prefix passed when restarting a mounted server after a drive resize. " +
+					"Changing this attribute never updates the drive or restarts any server.",
+				Type:         schema.TypeString,
+				Optional:     true,
+				ValidateFunc: validation.NoZeroValues,
+			},
+
+			"rolling_group": {
+				Description: "Serialize size-expansion restarts for all drives sharing this group name so at most " +
+					"one mounted server restarts at a time, with a circuit breaker on failure. " +
+					"Time spent waiting for the group's slot counts against `timeouts.update`, so set it to cover " +
+					"every earlier member's restart. " +
+					"Changing this attribute never updates the drive or restarts any server.",
+				Type:         schema.TypeString,
+				Optional:     true,
+				ValidateFunc: validation.NoZeroValues,
+			},
+
+			"pre_restart_command": {
+				Description: "Shell command run inside the `rolling_group` lock before stopping a mounted server for drive expansion. " +
+					"Changing this attribute never updates the drive or restarts any server.",
+				Type:     schema.TypeString,
+				Optional: true,
+			},
+
+			"post_restart_command": {
+				Description: "Shell command run inside the `rolling_group` lock after restarting a mounted server following drive expansion. " +
+					"Changing this attribute never updates the drive or restarts any server.",
+				Type:     schema.TypeString,
+				Optional: true,
+			},
 		},
 
 		CustomizeDiff: func(ctx context.Context, diff *schema.ResourceDiff, i interface{}) error {
@@ -138,7 +172,7 @@ Use "cloudsigma_library_drive" data source to find UUID of the library drive.
 }
 
 func resourceCloudSigmaDriveCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client := meta.(*cloudsigma.Client)
+	client := meta.(*providerClient).client
 
 	drive := &cloudsigma.Drive{
 		Media:       d.Get("media").(string),
@@ -206,7 +240,7 @@ func resourceCloudSigmaDriveCreate(ctx context.Context, d *schema.ResourceData, 
 }
 
 func resourceCloudSigmaDriveRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client := meta.(*cloudsigma.Client)
+	client := meta.(*providerClient).client
 
 	// Refresh the Drive state
 	drive, resp, err := client.Drives.Get(ctx, d.Id())
@@ -237,8 +271,20 @@ func resourceCloudSigmaDriveRead(ctx context.Context, d *schema.ResourceData, me
 	return nil
 }
 
-func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client := meta.(*cloudsigma.Client)
+var driveLocalOnlyAttrs = []string{
+	"avoid_name_prefix",
+	"rolling_group",
+	"pre_restart_command",
+	"post_restart_command",
+}
+
+func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, meta interface{}) (diags diag.Diagnostics) {
+	pc := meta.(*providerClient)
+	client := pc.client
+
+	if !d.HasChangesExcept(driveLocalOnlyAttrs...) {
+		return resourceCloudSigmaDriveRead(ctx, d, meta)
+	}
 
 	drive := &cloudsigma.Drive{
 		Media:       d.Get("media").(string),
@@ -256,41 +302,81 @@ func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, 
 	}
 	log.Printf("[DEBUG] Drive update configuration: %v", updateRequest)
 
-	if d.HasChange("size") {
+	var mountedOns []cloudsigma.ResourceLink
+	sizeChanged := d.HasChange("size")
+	if sizeChanged {
 		log.Printf("[DEBUG] Check if drive (%v) is mounted on any server", d.Id())
 		if v, ok := d.GetOk("mounted_on"); ok {
-			mountedOns, err := expandMountedOn(v.([]interface{}))
+			var err error
+			mountedOns, err = expandMountedOn(v.([]interface{}))
 			if err != nil {
 				return diag.FromErr(err)
 			}
+		}
+	}
 
-			for _, mountedOn := range mountedOns {
-				err := stopServer(ctx, client, mountedOn.UUID)
-				if err != nil {
-					return diag.FromErr(err)
+	rollingGroup := d.Get("rolling_group").(string)
+	preCmd := d.Get("pre_restart_command").(string)
+	postCmd := d.Get("post_restart_command").(string)
+	avoidPrefix := d.Get("avoid_name_prefix").(string)
+	driveName := d.Get("name").(string)
+
+	var opErr error
+	var hookEnvs []map[string]string
+	var stopped []string // servers this update stopped and has not started yet
+	if sizeChanged && len(mountedOns) > 0 {
+		// Taken before the rolling slot (always in that order, so no deadlock) and
+		// released last, after any restartAfterFailure.
+		serverIDs := make([]string, len(mountedOns))
+		for i, m := range mountedOns {
+			serverIDs[i] = m.UUID
+		}
+		unlock, lockErr := pc.servers.lockAll(ctx, serverIDs)
+		if lockErr != nil {
+			return diag.FromErr(lockErr)
+		}
+		defer unlock()
+
+		release, acqErr := pc.rolling.Acquire(ctx, rollingGroup)
+		if acqErr != nil {
+			return diag.FromErr(acqErr)
+		}
+		defer func() { release(driveName, opErr) }()
+		// Runs before release: any failure after the first stop must not leave servers down.
+		defer func() {
+			if opErr != nil {
+				diags = append(diags, restartAfterFailure(ctx, client, stopped, avoidPrefix)...)
+			}
+		}()
+
+		for _, mountedOn := range mountedOns {
+			srv, _, getErr := client.Servers.Get(ctx, mountedOn.UUID)
+			if getErr != nil {
+				opErr = fmt.Errorf("error retrieving mounted server (%s): %w", mountedOn.UUID, getErr)
+				return diag.FromErr(opErr)
+			}
+			env := serverHookEnv(srv.UUID, srv.Name, rollingGroup, srv.Meta)
+			hookEnvs = append(hookEnvs, env)
+			if preCmd != "" && srv.Status == "running" {
+				if hookErr := runRestartHook(ctx, "pre_restart", preCmd, env); hookErr != nil {
+					opErr = hookErr
+					return diag.FromErr(opErr)
 				}
+			}
+			if srv.Status != "stopped" {
+				stopped = append(stopped, mountedOn.UUID)
+			}
+			if stopErr := stopServer(ctx, client, mountedOn.UUID); stopErr != nil {
+				opErr = stopErr
+				return diag.FromErr(opErr)
 			}
 		}
 	}
 
 	_, _, err := client.Drives.Update(ctx, d.Id(), updateRequest)
 	if err != nil {
+		opErr = err
 		return diag.FromErr(err)
-	}
-
-	// start servers if drive was mounted
-	if v, ok := d.GetOk("mounted_on"); ok {
-		mountedOns, err := expandMountedOn(v.([]interface{}))
-		if err != nil {
-			return diag.FromErr(err)
-		}
-
-		for _, mountedOn := range mountedOns {
-			err := startServer(ctx, client, mountedOn.UUID, "")
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		}
 	}
 
 	stateConf := &retry.StateChangeConf{
@@ -302,14 +388,37 @@ func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, 
 		MinTimeout: 3 * time.Second,
 	}
 	if _, err := stateConf.WaitForStateContext(ctx); err != nil {
-		return diag.Errorf("error waiting for drive (%s) to be updated: %s", d.Id(), err)
+		opErr = fmt.Errorf("error waiting for drive (%s) to be updated: %w", d.Id(), err)
+		return diag.FromErr(opErr)
+	}
+
+	// Restart servers that were stopped for size expansion.
+	if sizeChanged && len(mountedOns) > 0 {
+		for i, mountedOn := range mountedOns {
+			// A server that was already stopped stays stopped and gets no post hook.
+			if !slices.Contains(stopped, mountedOn.UUID) {
+				continue
+			}
+			// Dropped before the attempt: a failed start is not retried, but later servers still are.
+			stopped = slices.DeleteFunc(stopped, func(id string) bool { return id == mountedOn.UUID })
+			if startErr := startServer(ctx, client, mountedOn.UUID, avoidPrefix); startErr != nil {
+				opErr = startErr
+				return diag.FromErr(opErr)
+			}
+			if postCmd != "" && i < len(hookEnvs) {
+				if hookErr := runRestartHook(ctx, "post_restart", postCmd, hookEnvs[i]); hookErr != nil {
+					opErr = hookErr
+					return diag.FromErr(opErr)
+				}
+			}
+		}
 	}
 
 	return resourceCloudSigmaDriveRead(ctx, d, meta)
 }
 
 func resourceCloudSigmaDriveDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
-	client := meta.(*cloudsigma.Client)
+	client := meta.(*providerClient).client
 
 	if v, ok := d.GetOk("mounted_on"); ok {
 		mountedOns, err := expandMountedOn(v.([]interface{}))

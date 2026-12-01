@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sort"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -84,6 +86,7 @@ func (d *serverAvailabilityGroupsDataSource) Read(ctx context.Context, _ datasou
 		response.Diagnostics.AddError("Unable to read server availability groups", fmt.Sprintf("%s", err))
 		return
 	}
+	normalizeAvailabilityGroups(groups)
 
 	list, diags := types.ListValueFrom(ctx, types.ListType{ElemType: types.StringType}, groups)
 	response.Diagnostics.Append(diags...)
@@ -96,4 +99,15 @@ func (d *serverAvailabilityGroupsDataSource) Read(ctx context.Context, _ datasou
 		Groups: list,
 	}
 	response.Diagnostics.Append(response.State.Set(ctx, &data)...)
+}
+
+// normalizeAvailabilityGroups sorts each host's server UUIDs and then sorts the
+// host groups deterministically so plan output does not churn on API ordering.
+func normalizeAvailabilityGroups(groups [][]string) {
+	for i := range groups {
+		sort.Strings(groups[i])
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		return strings.Join(groups[i], ",") < strings.Join(groups[j], ",")
+	})
 }
