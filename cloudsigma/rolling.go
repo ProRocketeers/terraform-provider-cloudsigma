@@ -109,10 +109,18 @@ func (c *rollingCoordinator) Acquire(ctx context.Context, group string) (func(me
 
 	g := c.getGroup(group)
 	log.Printf("[INFO] [rolling] Waiting for slot in rolling_group=%q", group)
+	cancelled := func() error {
+		return fmt.Errorf("cancelled while waiting for rolling group %q (the wait counts against timeouts.update; raise it to cover every earlier member's restart): %w", group, ctx.Err())
+	}
 	select {
 	case g.sem <- struct{}{}:
+		// select picks randomly when both are ready, so a free slot can win over an expired ctx.
+		if ctx.Err() != nil {
+			<-g.sem
+			return nil, cancelled()
+		}
 	case <-ctx.Done():
-		return nil, fmt.Errorf("cancelled while waiting for rolling group %q (the wait counts against timeouts.update; raise it to cover every earlier member's restart): %w", group, ctx.Err())
+		return nil, cancelled()
 	}
 
 	c.mu.Lock()
@@ -145,6 +153,11 @@ func (c *rollingCoordinator) Acquire(ctx context.Context, group string) (func(me
 	return release, nil
 }
 
+var hookEnvVars = []string{
+	"CLOUDSIGMA_RESTART_PHASE", "CLOUDSIGMA_SERVER_ID", "CLOUDSIGMA_SERVER_NAME",
+	"CLOUDSIGMA_ROLLING_GROUP", "CLOUDSIGMA_SERVER_PRIVATE_IP",
+}
+
 // runRestartHook executes a shell command (pre_restart_command or
 // post_restart_command) with server context exported as environment variables.
 // The shell runs in its own process group so context cancellation terminates
@@ -159,7 +172,11 @@ func runRestartHook(ctx context.Context, phase, command string, extraEnv map[str
 	killProcessGroupOnCancel(cmd)
 	cmd.WaitDelay = 5 * time.Second
 
-	env := append([]string(nil), os.Environ()...)
+	// Drop inherited hook variables, so an unset one is really unset.
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(hookEnvVars, k)
+	})
 	env = append(env, "CLOUDSIGMA_RESTART_PHASE="+phase)
 	for k, v := range extraEnv {
 		env = append(env, k+"="+v)

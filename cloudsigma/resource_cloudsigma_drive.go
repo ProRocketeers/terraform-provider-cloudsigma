@@ -134,6 +134,9 @@ Use "cloudsigma_library_drive" data source to find UUID of the library drive.
 					"one mounted server restarts at a time, with a circuit breaker on failure. " +
 					"Time spent waiting for the group's slot counts against `timeouts.update`, so set it to cover " +
 					"every earlier member's restart. " +
+					"Restarts use this drive's `rolling_group`, hooks and `avoid_name_prefix`, never the mounted " +
+					"server's: set the same values here as on the servers to share their group. A drive mounted on " +
+					"several servers stops all of them together, in one slot. " +
 					"Changing this attribute never updates the drive or restarts any server.",
 				Type:         schema.TypeString,
 				Optional:     true,
@@ -142,6 +145,9 @@ Use "cloudsigma_library_drive" data source to find UUID of the library drive.
 
 			"pre_restart_command": {
 				Description: "Shell command run inside the `rolling_group` lock before stopping a mounted server for drive expansion. " +
+					"Runs via `sh -c` only for servers that are `running`, with the same environment variables as the server's " +
+					"`pre_restart_command`, except `CLOUDSIGMA_ROLLING_GROUP` is the drive's `rolling_group` and " +
+					"`CLOUDSIGMA_SERVER_PRIVATE_IP` comes from the server's live `meta` only (a `private_ip` added in the same apply is not seen). " +
 					"Changing this attribute never updates the drive or restarts any server.",
 				Type:     schema.TypeString,
 				Optional: true,
@@ -149,6 +155,7 @@ Use "cloudsigma_library_drive" data source to find UUID of the library drive.
 
 			"post_restart_command": {
 				Description: "Shell command run inside the `rolling_group` lock after restarting a mounted server following drive expansion. " +
+					"Runs via `sh -c` only for servers that ran `pre_restart_command`, with the same environment variables. " +
 					"Changing this attribute never updates the drive or restarts any server.",
 				Type:     schema.TypeString,
 				Optional: true,
@@ -355,9 +362,13 @@ func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, 
 				opErr = fmt.Errorf("error retrieving mounted server (%s): %w", mountedOn.UUID, getErr)
 				return diag.FromErr(opErr)
 			}
-			env := serverHookEnv(srv.UUID, srv.Name, rollingGroup, srv.Meta)
+			// Hooks only for a running server, as in the server update; nil env = no post hook.
+			var env map[string]string
+			if srv.Status == "running" {
+				env = serverHookEnv(srv.UUID, srv.Name, rollingGroup, srv.Meta)
+			}
 			hookEnvs = append(hookEnvs, env)
-			if preCmd != "" && srv.Status == "running" {
+			if preCmd != "" && env != nil {
 				if hookErr := runRestartHook(ctx, "pre_restart", preCmd, env); hookErr != nil {
 					opErr = hookErr
 					return diag.FromErr(opErr)
@@ -395,7 +406,7 @@ func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, 
 	// Restart servers that were stopped for size expansion.
 	if sizeChanged && len(mountedOns) > 0 {
 		for i, mountedOn := range mountedOns {
-			// A server that was already stopped stays stopped and gets no post hook.
+			// A server that was already stopped stays stopped.
 			if !slices.Contains(stopped, mountedOn.UUID) {
 				continue
 			}
@@ -405,7 +416,7 @@ func resourceCloudSigmaDriveUpdate(ctx context.Context, d *schema.ResourceData, 
 				opErr = startErr
 				return diag.FromErr(opErr)
 			}
-			if postCmd != "" && i < len(hookEnvs) {
+			if postCmd != "" && i < len(hookEnvs) && hookEnvs[i] != nil {
 				if hookErr := runRestartHook(ctx, "post_restart", postCmd, hookEnvs[i]); hookErr != nil {
 					opErr = hookErr
 					return diag.FromErr(opErr)

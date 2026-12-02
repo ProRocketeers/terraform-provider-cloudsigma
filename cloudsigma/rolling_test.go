@@ -727,3 +727,55 @@ func TestServerLocks_SerializesOverlappingServers(t *testing.T) {
 	}
 	unlockA()
 }
+
+// TestFilterManagedDrives_LiveBootOrderWins: a boot order swapped outside
+// Terraform must reach state, so the plan shows it as drift.
+func TestFilterManagedDrives_LiveBootOrderWins(t *testing.T) {
+	live := []cloudsigma.ServerDrive{
+		{BootOrder: 2, Drive: &cloudsigma.Drive{UUID: "boot"}},
+		{BootOrder: 1, Drive: &cloudsigma.Drive{UUID: "data"}},
+		{Drive: &cloudsigma.Drive{UUID: "no-order"}},
+	}
+	tracked := []interface{}{
+		map[string]interface{}{"uuid": "no-order"},
+		map[string]interface{}{"uuid": "boot"},
+		map[string]interface{}{"uuid": "data"},
+	}
+	var got []string
+	for _, dr := range filterManagedDrives(live, tracked) {
+		got = append(got, dr.Drive.UUID)
+	}
+	if want := []string{"data", "boot", "no-order"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+}
+
+// TestRollingCoordinator_CancelledCtxNeverTakesSlot: a free slot must not win
+// over an expired ctx, and the refusal must leave the slot free.
+func TestRollingCoordinator_CancelledCtxNeverTakesSlot(t *testing.T) {
+	coord := newRollingCoordinator()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 200; i++ { // select picks randomly; repeat to hit both cases
+		if _, err := coord.Acquire(ctx, "g"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Acquire with cancelled ctx: err = %v", err)
+		}
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	release, err := coord.Acquire(ctx2, "g")
+	if err != nil {
+		t.Fatalf("slot leaked by cancelled Acquire: %v", err)
+	}
+	release("m", nil)
+}
+
+// TestRunRestartHook_InheritedVarsDropped: an unset hook variable must not
+// leak in from the provider's own environment.
+func TestRunRestartHook_InheritedVarsDropped(t *testing.T) {
+	t.Setenv("CLOUDSIGMA_SERVER_PRIVATE_IP", "10.9.9.9")
+	env := serverHookEnv("id", "n", "g", nil)
+	if err := runRestartHook(context.Background(), "pre_restart", `test -z "$CLOUDSIGMA_SERVER_PRIVATE_IP"`, env); err != nil {
+		t.Fatalf("inherited CLOUDSIGMA_SERVER_PRIVATE_IP reached the hook: %v", err)
+	}
+}

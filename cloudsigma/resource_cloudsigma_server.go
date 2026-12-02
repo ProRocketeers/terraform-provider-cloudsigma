@@ -2,15 +2,18 @@ package cloudsigma
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log"
 	"maps"
+	"math"
 	"math/big"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -192,7 +195,9 @@ The server resource allows you to manage CloudSigma servers.
 			"ignore_unmanaged_drives": {
 				Description: "Ignore drives attached outside Terraform (for example hot-plugged CSI persistent volumes). " +
 					"When enabled, externally attached drives are omitted from state refresh (preventing drift noise) " +
-					"and preserved when updating managed drives. Changing this attribute never updates or restarts the server.",
+					"and preserved when updating managed drives. Managed drives are read in live `boot_order`, so a boot order " +
+					"changed outside Terraform (or differing from `drive` order) shows as a drive change, which restarts the server. " +
+					"Changing this attribute never updates or restarts the server.",
 				// No Default: it would show a diff on every server written before this attribute existed.
 				Type:     schema.TypeBool,
 				Optional: true,
@@ -203,6 +208,8 @@ The server resource allows you to manage CloudSigma servers.
 					"one server restarts at a time. If any server in the group fails during its restart or hooks, " +
 					"remaining peers abort immediately (circuit breaker). Time spent waiting for the group's slot counts " +
 					"against `timeouts.update` (30m by default), so set it to cover every earlier member's restart. " +
+					"A drive resize that restarts a server joins the group only if the `cloudsigma_drive` sets the same " +
+					"`rolling_group`; it uses the drive's own hooks and `avoid_name_prefix`, not the server's. " +
 					"Changing this attribute never updates or restarts the server.",
 				Type:         schema.TypeString,
 				Optional:     true,
@@ -211,9 +218,11 @@ The server resource allows you to manage CloudSigma servers.
 
 			"pre_restart_command": {
 				Description: "Shell command (executed via `sh -c`) run inside the `rolling_group` lock immediately " +
-					"before stopping a running server for an update (for example to cordon and drain a Kubernetes node). " +
+					"before stopping a server for an update (for example to cordon and drain a Kubernetes node). " +
+					"Runs only when the server is `running`; a server in any other state is restarted without hooks. " +
 					"Receives `CLOUDSIGMA_SERVER_ID`, `CLOUDSIGMA_SERVER_NAME`, `CLOUDSIGMA_ROLLING_GROUP`, " +
-					"`CLOUDSIGMA_SERVER_PRIVATE_IP`, and `CLOUDSIGMA_RESTART_PHASE=pre_restart`. " +
+					"`CLOUDSIGMA_RESTART_PHASE=pre_restart`, and `CLOUDSIGMA_SERVER_PRIVATE_IP` (only when `meta` has a " +
+					"`private_ip` key; unset otherwise, even if set in Terraform's own environment). Needs a POSIX `sh` on `PATH` (on Windows, Git Bash or WSL). " +
 					"Changing this attribute never updates or restarts the server.",
 				Type:     schema.TypeString,
 				Optional: true,
@@ -222,8 +231,10 @@ The server resource allows you to manage CloudSigma servers.
 			"post_restart_command": {
 				Description: "Shell command (executed via `sh -c`) run inside the `rolling_group` lock immediately " +
 					"after starting a server during an update (for example to wait for Kubernetes Ready and uncordon). " +
+					"Runs only if `pre_restart_command` would have, i.e. the server was `running` before the update. " +
 					"Receives `CLOUDSIGMA_SERVER_ID`, `CLOUDSIGMA_SERVER_NAME`, `CLOUDSIGMA_ROLLING_GROUP`, " +
-					"`CLOUDSIGMA_SERVER_PRIVATE_IP`, and `CLOUDSIGMA_RESTART_PHASE=post_restart`. " +
+					"`CLOUDSIGMA_RESTART_PHASE=post_restart`, and `CLOUDSIGMA_SERVER_PRIVATE_IP` (only when `meta` has a " +
+					"`private_ip` key; unset otherwise, even if set in Terraform's own environment). Needs a POSIX `sh` on `PATH` (on Windows, Git Bash or WSL). " +
 					"Changing this attribute never updates or restarts the server.",
 				Type:     schema.TypeString,
 				Optional: true,
@@ -607,6 +618,7 @@ func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData,
 	var opErr error
 	var hookEnv map[string]string
 	stoppedHere := false
+	hooked := false
 	if needRestart {
 		release, acqErr := pc.rolling.Acquire(ctx, rollingGroup)
 		if acqErr != nil {
@@ -633,7 +645,10 @@ func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData,
 		maps.Copy(hookMeta, configMeta)
 		hookEnv = serverHookEnv(d.Id(), serverName, rollingGroup, hookMeta)
 
-		if preCmd := d.Get("pre_restart_command").(string); preCmd != "" && current.Status == "running" {
+		// Hooks only for a running server: draining one that is stopping, paused or
+		// unavailable can hang and trip the circuit breaker. post pairs with pre.
+		hooked = current.Status == "running"
+		if preCmd := d.Get("pre_restart_command").(string); preCmd != "" && hooked {
 			if hookErr := runRestartHook(ctx, "pre_restart", preCmd, hookEnv); hookErr != nil {
 				opErr = hookErr
 				return diag.FromErr(opErr)
@@ -687,14 +702,14 @@ func resourceCloudSigmaServerUpdate(ctx context.Context, d *schema.ResourceData,
 		return diag.FromErr(err)
 	}
 
-	// A server that was already stopped stays stopped and gets no post hook.
+	// A server that was already stopped stays stopped.
 	if stoppedHere {
 		stoppedHere = false // a failed start is not retried by restartAfterFailure
 		if err = startServer(ctx, client, d.Id(), avoidPrefix); err != nil {
 			opErr = err
 			return diag.FromErr(opErr)
 		}
-		if postCmd := d.Get("post_restart_command").(string); postCmd != "" {
+		if postCmd := d.Get("post_restart_command").(string); postCmd != "" && hooked {
 			if hookErr := runRestartHook(ctx, "post_restart", postCmd, hookEnv); hookErr != nil {
 				opErr = hookErr
 				return diag.FromErr(opErr)
@@ -756,9 +771,10 @@ func configuredManagedDrives(d *schema.ResourceData) []interface{} {
 }
 
 // filterManagedDrives returns only the live drives whose UUIDs appear in
-// tracked (from config or prior Terraform state), preserving tracked ordering
-// so externally hot-plugged drives (e.g. CSI volumes) never enter state or
-// cause plan drift.
+// tracked (from config or prior Terraform state), so externally hot-plugged
+// drives (e.g. CSI volumes) never enter state or cause plan drift. They are
+// sorted by live boot_order; tracked order breaks ties and places drives
+// without one last.
 func filterManagedDrives(live []cloudsigma.ServerDrive, tracked []interface{}) []cloudsigma.ServerDrive {
 	if live == nil {
 		return nil
@@ -788,6 +804,19 @@ func filterManagedDrives(live []cloudsigma.ServerDrive, tracked []interface{}) [
 			seen[uuid] = struct{}{}
 		}
 	}
+	// Live boot_order wins, so with ignore_unmanaged_drives a reorder made
+	// outside Terraform shows as drift (and applying it restarts the server).
+	// Drives without one keep their tracked order, after those that have one.
+	slices.SortStableFunc(filtered, func(a, b cloudsigma.ServerDrive) int {
+		ka, kb := a.BootOrder, b.BootOrder
+		if ka <= 0 {
+			ka = math.MaxInt
+		}
+		if kb <= 0 {
+			kb = math.MaxInt
+		}
+		return cmp.Compare(ka, kb)
+	})
 	return filtered
 }
 
