@@ -761,9 +761,21 @@ func TestRollingCoordinator_CancelledCtxNeverTakesSlot(t *testing.T) {
 			t.Fatalf("Acquire with cancelled ctx: err = %v", err)
 		}
 	}
-	release, err := coord.Acquire(context.Background(), "g")
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	release, err := coord.Acquire(ctx2, "g")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("slot leaked by cancelled Acquire: %v", err)
 	}
 	release("m", nil)
+}
+
+// TestRunRestartHook_InheritedVarsDropped: an unset hook variable must not
+// leak in from the provider's own environment.
+func TestRunRestartHook_InheritedVarsDropped(t *testing.T) {
+	t.Setenv("CLOUDSIGMA_SERVER_PRIVATE_IP", "10.9.9.9")
+	env := serverHookEnv("id", "n", "g", nil)
+	if err := runRestartHook(context.Background(), "pre_restart", `test -z "$CLOUDSIGMA_SERVER_PRIVATE_IP"`, env); err != nil {
+		t.Fatalf("inherited CLOUDSIGMA_SERVER_PRIVATE_IP reached the hook: %v", err)
+	}
 }

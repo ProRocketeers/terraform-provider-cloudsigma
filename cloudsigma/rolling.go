@@ -153,6 +153,11 @@ func (c *rollingCoordinator) Acquire(ctx context.Context, group string) (func(me
 	return release, nil
 }
 
+var hookEnvVars = []string{
+	"CLOUDSIGMA_RESTART_PHASE", "CLOUDSIGMA_SERVER_ID", "CLOUDSIGMA_SERVER_NAME",
+	"CLOUDSIGMA_ROLLING_GROUP", "CLOUDSIGMA_SERVER_PRIVATE_IP",
+}
+
 // runRestartHook executes a shell command (pre_restart_command or
 // post_restart_command) with server context exported as environment variables.
 // The shell runs in its own process group so context cancellation terminates
@@ -167,7 +172,11 @@ func runRestartHook(ctx context.Context, phase, command string, extraEnv map[str
 	killProcessGroupOnCancel(cmd)
 	cmd.WaitDelay = 5 * time.Second
 
-	env := append([]string(nil), os.Environ()...)
+	// Drop inherited hook variables, so an unset one is really unset.
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		return slices.Contains(hookEnvVars, k)
+	})
 	env = append(env, "CLOUDSIGMA_RESTART_PHASE="+phase)
 	for k, v := range extraEnv {
 		env = append(env, k+"="+v)
